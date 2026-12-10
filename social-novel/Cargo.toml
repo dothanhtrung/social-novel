@@ -19,7 +19,7 @@ clap = { workspace = true, features = ["derive"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
-tera = { workspace = true }
+tera = { workspace = true, features = ["glob_fs"] }
 dotenvy = { workspace = true }
 parking_lot = { workspace = true }
 sqlx = { workspace = true, features = ["runtime-tokio", "tls-rustls-ring-webpki", "time", "migrate"] }

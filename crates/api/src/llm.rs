@@ -3,6 +3,7 @@
 //! `POST {base}/v1/chat/completions` takes OpenAI-style `messages`.
 //! The reply text is `choices[0].message.content`.
 
+use my_config::LlmServer;
 use serde::Deserialize;
 
 const CHAT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
@@ -34,7 +35,8 @@ struct ChatMessage {
 }
 
 /// Send one prompt and return the assistant text. Non-streaming.
-pub async fn chat_completion(base_url: &str, prompt: &str) -> anyhow::Result<String> {
+/// `api_key` is sent as a bearer token when it is not empty.
+pub async fn chat_completion(base_url: &str, api_key: &str, prompt: &str) -> anyhow::Result<String> {
     let url = chat_completions_url(base_url);
     let client = reqwest::Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
@@ -46,7 +48,12 @@ pub async fn chat_completion(base_url: &str, prompt: &str) -> anyhow::Result<Str
             {"role": "user", "content": prompt}
         ]
     });
-    let resp = client.post(&url).json(&body).send().await?;
+    let mut request = client.post(&url).json(&body);
+    let key = api_key.trim();
+    if !key.is_empty() {
+        request = request.bearer_auth(key);
+    }
+    let resp = request.send().await?;
     let status = resp.status();
     let text = resp.text().await?;
     if !status.is_success() {
@@ -67,17 +74,20 @@ pub async fn chat_completion(base_url: &str, prompt: &str) -> anyhow::Result<Str
     Ok(content)
 }
 
-/// Try each base URL in order. The first server that returns a reply is used.
-pub async fn chat_completion_first(base_urls: &[String], prompt: &str) -> anyhow::Result<String> {
-    let urls: Vec<&str> = base_urls.iter().map(|url| url.trim()).filter(|url| !url.is_empty()).collect();
-    if urls.is_empty() {
+/// Try each server in order. The first server that returns a reply is used.
+pub async fn chat_completion_first(servers: &[LlmServer], prompt: &str) -> anyhow::Result<String> {
+    let servers: Vec<&LlmServer> = servers
+        .iter()
+        .filter(|server| !server.url.trim().is_empty())
+        .collect();
+    if servers.is_empty() {
         anyhow::bail!("No LLM server URL");
     }
     let mut errors = Vec::new();
-    for base in urls {
-        match chat_completion(base, prompt).await {
+    for server in servers {
+        match chat_completion(&server.url, &server.api_key, prompt).await {
             Ok(text) => return Ok(text),
-            Err(e) => errors.push(format!("{base}: {e}")),
+            Err(e) => errors.push(format!("{}: {e}", server.url)),
         }
     }
     anyhow::bail!("{}", errors.join("; "))

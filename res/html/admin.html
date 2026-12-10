@@ -246,13 +246,13 @@
                             <div class="space-y-4">
                                 <div>
                                     <div class="flex items-center justify-between gap-2 mb-2">
-                                        <span class="font-semibold text-[15px]">LLM server URLs</span>
+                                        <span class="font-semibold text-[15px]">LLM servers</span>
                                         <button type="button" id="settings-llm-url-add"
                                                 class="shrink-0 w-10 h-10 rounded-lg font-semibold bg-fb-hover text-[#050505]"
-                                                aria-label="Add LLM server URL">+</button>
+                                                aria-label="Add LLM server">+</button>
                                     </div>
                                     <div id="settings-llm-urls" class="space-y-2"></div>
-                                    <p class="text-[13px] text-fb-gray-text mt-1">Tried in order. The first server that answers is used.</p>
+                                    <p class="text-[13px] text-fb-gray-text mt-1">Tried in order. The first server that answers is used. Add an API key when the server needs one. Press ✓ to check a server's connection.</p>
                                 </div>
                                 <div>
                                     <label class="fb-label" for="settings-llm-chat-setup">Chat setup prompt</label>
@@ -664,62 +664,123 @@
         settingsForm.elements["basic_auth_user"].value = loadedSettings.basic_auth_user || "";
         settingsForm.elements["basic_auth_pass"].value = loadedSettings.basic_auth_pass || "";
         const llm = loadedSettings.llm || {};
-        renderLlmUrls(llmUrlList(llm));
+        renderLlmServers(llmServerList(llm));
         settingsForm.elements["chat_setup_prompt"].value =
             llm.chat_setup_prompt || llm.character_setup_prompt || "";
     }
 
-    function llmUrlList(llm) {
-        if (Array.isArray(llm.urls) && llm.urls.some((url) => String(url).trim())) {
-            return llm.urls.map((url) => String(url));
+    function llmServerList(llm) {
+        const servers = [];
+        const push = (url, apiKey) => {
+            const server = {url: String(url || "").trim(), api_key: String(apiKey || "").trim()};
+            if (server.url || server.api_key) servers.push(server);
+        };
+        if (Array.isArray(llm.urls)) {
+            llm.urls.forEach((entry) => {
+                if (entry && typeof entry === "object") push(entry.url, entry.api_key);
+                else push(entry, "");
+            });
+        } else if (Array.isArray(llm.url)) {
+            llm.url.forEach((url) => push(url, ""));
+        } else if (llm.url) {
+            push(llm.url, "");
         }
-        if (Array.isArray(llm.url)) {
-            return llm.url.length ? llm.url.map((url) => String(url)) : [""];
-        }
-        if (llm.url) return [String(llm.url)];
-        return [""];
+        if (!servers.length) servers.push({url: "", api_key: ""});
+        return servers;
     }
 
-    function renderLlmUrls(urls) {
+    function renderLlmServers(servers) {
         const list = document.getElementById("settings-llm-urls");
         list.innerHTML = "";
-        const values = urls && urls.length ? urls : [""];
-        values.forEach((url) => addLlmUrlRow(url));
+        const values = servers && servers.length ? servers : [{url: "", api_key: ""}];
+        values.forEach((server) => addLlmServerRow(server));
     }
 
-    function addLlmUrlRow(value) {
+    function addLlmServerRow(server) {
         const list = document.getElementById("settings-llm-urls");
+        const wrap = document.createElement("div");
         const row = document.createElement("div");
         row.className = "flex items-center gap-2";
         const input = document.createElement("input");
         input.type = "url";
         input.className = "fb-input";
         input.placeholder = "http://127.0.0.1:8080";
-        input.value = value || "";
+        input.value = (server && server.url) || "";
         input.setAttribute("aria-label", "LLM server URL");
         input.style.width = "auto";
         input.style.flex = "1";
         input.style.minWidth = "0";
+        const keyInput = document.createElement("input");
+        keyInput.type = "password";
+        keyInput.className = "fb-input";
+        keyInput.placeholder = "API key (optional)";
+        keyInput.value = (server && server.api_key) || "";
+        keyInput.setAttribute("aria-label", "LLM server API key");
+        keyInput.style.width = "auto";
+        keyInput.style.flex = "1";
+        keyInput.style.minWidth = "0";
+        const check = document.createElement("button");
+        check.type = "button";
+        check.className = "shrink-0 w-10 h-10 rounded-lg font-semibold bg-fb-hover text-[#050505]";
+        check.textContent = "\u2713";
+        check.title = "Check connection";
+        check.setAttribute("aria-label", "Check connection");
         const remove = document.createElement("button");
         remove.type = "button";
         remove.className = "shrink-0 w-10 h-10 rounded-lg font-semibold bg-fb-hover text-[#050505]";
         remove.textContent = "\u2212";
-        remove.setAttribute("aria-label", "Remove LLM server URL");
-        remove.addEventListener("click", () => {
-            row.remove();
-            if (!list.children.length) addLlmUrlRow("");
+        remove.setAttribute("aria-label", "Remove LLM server");
+        const status = document.createElement("p");
+        status.className = "text-[13px] text-fb-gray-text mt-1 break-words";
+        check.addEventListener("click", async () => {
+            const url = input.value.trim();
+            if (!url) {
+                status.textContent = "Enter the server URL first.";
+                status.className = "text-[13px] text-red-500 mt-1 break-words";
+                return;
+            }
+            check.disabled = true;
+            status.textContent = "Checking...";
+            status.className = "text-[13px] text-fb-gray-text mt-1 break-words";
+            try {
+                const res = await fetch("/api/admin/llm/check", {
+                    method: "POST",
+                    headers: {"Content-Type": "application/json"},
+                    body: JSON.stringify({url, api_key: keyInput.value.trim()}),
+                });
+                const data = await res.json().catch(() => ({}));
+                if (data.err) {
+                    status.textContent = "\u2717 " + data.err;
+                    status.className = "text-[13px] text-red-500 mt-1 break-words";
+                } else {
+                    status.textContent = "\u2713 " + (data.msg || "Connected");
+                    status.className = "text-[13px] text-[#31A24C] mt-1 break-words";
+                }
+            } catch (err) {
+                status.textContent = "\u2717 " + (err.message || err);
+                status.className = "text-[13px] text-red-500 mt-1 break-words";
+            }
+            check.disabled = false;
         });
-        row.append(input, remove);
-        list.append(row);
+        remove.addEventListener("click", () => {
+            wrap.remove();
+            if (!list.children.length) addLlmServerRow({});
+        });
+        row.append(input, keyInput, check, remove);
+        wrap.append(row, status);
+        list.append(wrap);
     }
 
-    function collectLlmUrls() {
-        return Array.from(document.querySelectorAll("#settings-llm-urls input"))
-            .map((input) => input.value.trim())
-            .filter(Boolean);
+    function collectLlmServers() {
+        return Array.from(document.querySelectorAll("#settings-llm-urls > div"))
+            .map((row) => {
+                const inputs = row.querySelectorAll("input");
+                return {url: inputs[0].value.trim(), api_key: inputs[1].value.trim()};
+            })
+            .filter((server) => server.url);
     }
 
-    document.getElementById("settings-llm-url-add").addEventListener("click", () => addLlmUrlRow(""));
+    document.getElementById("settings-llm-url-add").addEventListener("click", () => addLlmServerRow({}));
 
     async function fetchSettings() {
         try {
@@ -759,7 +820,7 @@
                 postgres: {db_path: settingsForm.elements["db_postgres"].value.trim()},
             },
             llm: {
-                urls: collectLlmUrls(),
+                urls: collectLlmServers(),
                 chat_setup_prompt: settingsForm.elements["chat_setup_prompt"].value,
             },
         };

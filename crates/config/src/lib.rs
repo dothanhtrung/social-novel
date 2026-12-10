@@ -1,7 +1,7 @@
 
 use ron::ser::{to_string_pretty, PrettyConfig};
 use serde::de::Deserializer;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -52,11 +52,40 @@ fn default_chat_setup_prompt() -> String {
     DEFAULT_CHAT_SETUP_PROMPT.to_string()
 }
 
+/// One LLM server: a base URL plus an optional API key.
+/// A server without auth keeps an empty key and loads from a plain URL string.
+#[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
+pub struct LlmServer {
+    pub url: String,
+    #[serde(default)]
+    pub api_key: String,
+}
+
+/// An entry without a key saves as a plain string, so old config files stay unchanged.
+impl Serialize for LlmServer {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.api_key.is_empty() {
+            return serializer.serialize_str(&self.url);
+        }
+        #[derive(Serialize)]
+        struct WithKey<'a> {
+            url: &'a str,
+            api_key: &'a str,
+        }
+        WithKey {
+            url: &self.url,
+            api_key: &self.api_key,
+        }
+        .serialize(serializer)
+    }
+}
+
 #[derive(Debug, Serialize, Clone)]
 pub struct LLMConfig {
-    /// Base URLs of LLM servers, tried in order. The first one that answers is used.
+    /// LLM servers, tried in order. The first one that answers is used.
+    /// Each entry is a URL string, or `(url: ..., api_key: ...)` for a server that needs auth.
     /// An older config may still say `url` (one string, or a list). That loads into this field.
-    pub urls: Vec<String>,
+    pub urls: Vec<LlmServer>,
     /// Overall prompt for an LLM chat reply. Placeholders are replaced at send time.
     pub chat_setup_prompt: String,
 }
@@ -74,12 +103,20 @@ impl Default for LlmUrlField {
     }
 }
 
+/// One `urls` entry: a bare URL or a `{url, api_key}` struct.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum LlmServerField {
+    Entry(LlmServer),
+    Url(String),
+}
+
 impl<'de> Deserialize<'de> for LLMConfig {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
         struct Raw {
             #[serde(default)]
-            urls: Vec<String>,
+            urls: Vec<LlmServerField>,
             #[serde(default)]
             url: LlmUrlField,
             #[serde(default = "default_chat_setup_prompt", alias = "character_setup_prompt")]
@@ -87,15 +124,39 @@ impl<'de> Deserialize<'de> for LLMConfig {
         }
 
         let raw = Raw::deserialize(deserializer)?;
-        let mut urls = raw.urls;
-        if urls.iter().all(|url| url.trim().is_empty()) {
-            urls = match raw.url {
-                LlmUrlField::Many(urls) => urls,
-                LlmUrlField::One(url) => vec![url],
+        let mut servers: Vec<LlmServer> = raw
+            .urls
+            .into_iter()
+            .map(|field| match field {
+                LlmServerField::Entry(entry) => entry,
+                LlmServerField::Url(url) => LlmServer {
+                    url,
+                    api_key: String::new(),
+                },
+            })
+            .collect();
+        if servers.iter().all(|server| server.url.trim().is_empty()) {
+            servers = match raw.url {
+                LlmUrlField::Many(urls) => urls
+                    .into_iter()
+                    .map(|url| LlmServer {
+                        url,
+                        api_key: String::new(),
+                    })
+                    .collect(),
+                LlmUrlField::One(url) => vec![LlmServer {
+                    url,
+                    api_key: String::new(),
+                }],
             };
         }
+        for server in &mut servers {
+            server.url = server.url.trim().to_string();
+            server.api_key = server.api_key.trim().to_string();
+        }
+        servers.retain(|server| !server.url.is_empty());
         Ok(Self {
-            urls: urls.into_iter().map(|url| url.trim().to_string()).filter(|url| !url.is_empty()).collect(),
+            urls: servers,
             chat_setup_prompt: raw.chat_setup_prompt,
         })
     }
@@ -237,17 +298,31 @@ mod tests {
         )
     }
 
+    fn server(url: &str) -> LlmServer {
+        LlmServer {
+            url: url.to_string(),
+            api_key: String::new(),
+        }
+    }
+
+    fn keyed_server(url: &str, api_key: &str) -> LlmServer {
+        LlmServer {
+            url: url.to_string(),
+            api_key: api_key.to_string(),
+        }
+    }
+
     #[test]
     fn llm_urls_load_from_legacy_url_string() {
         let cfg: Config = ron::from_str(&config_with_llm(r#"url: "http://127.0.0.1:8080", chat_setup_prompt: "hi""#)).unwrap();
-        assert_eq!(cfg.llm.urls, vec!["http://127.0.0.1:8080"]);
+        assert_eq!(cfg.llm.urls, vec![server("http://127.0.0.1:8080")]);
         assert_eq!(cfg.llm.chat_setup_prompt, "hi");
 
         let empty: Config = ron::from_str(&config_with_llm(r#"url: """#)).unwrap();
         assert!(empty.llm.urls.is_empty());
 
         let listed: Config = ron::from_str(&config_with_llm(r#"url: ["http://a", "http://b"]"#)).unwrap();
-        assert_eq!(listed.llm.urls, vec!["http://a".to_string(), "http://b".to_string()]);
+        assert_eq!(listed.llm.urls, vec![server("http://a"), server("http://b")]);
     }
 
     #[test]
@@ -256,8 +331,20 @@ mod tests {
             r#"urls: ["http://a", " http://b "], character_setup_prompt: "old""#,
         ))
         .unwrap();
-        assert_eq!(cfg.llm.urls, vec!["http://a".to_string(), "http://b".to_string()]);
+        assert_eq!(cfg.llm.urls, vec![server("http://a"), server("http://b")]);
         assert_eq!(cfg.llm.chat_setup_prompt, "old");
+    }
+
+    #[test]
+    fn llm_urls_load_api_key_entries() {
+        let cfg: Config = ron::from_str(&config_with_llm(
+            r#"urls: [(url: "http://a", api_key: "sk-a"), (url: "http://b"), "http://c"]"#,
+        ))
+        .unwrap();
+        assert_eq!(
+            cfg.llm.urls,
+            vec![keyed_server("http://a", "sk-a"), server("http://b"), server("http://c")]
+        );
     }
 
     #[test]
@@ -265,9 +352,19 @@ mod tests {
         let cfg: Config = ron::from_str(&config_with_llm(r#"urls: ["http://a", "http://b"]"#)).unwrap();
         let saved = to_string_pretty(&cfg.llm, PrettyConfig::default()).unwrap();
         let loaded: LLMConfig = ron::from_str(&saved).unwrap();
-        assert_eq!(loaded.urls, vec!["http://a".to_string(), "http://b".to_string()]);
+        assert_eq!(loaded.urls, vec![server("http://a"), server("http://b")]);
         assert!(saved.lines().any(|line| line.trim_start().starts_with("urls:")));
         assert!(!saved.lines().any(|line| line.trim_start().starts_with("url:")));
+    }
+
+    #[test]
+    fn llm_api_key_round_trip() {
+        let cfg: Config =
+            ron::from_str(&config_with_llm(r#"urls: [(url: "http://a", api_key: "sk-a")]"#)).unwrap();
+        let saved = to_string_pretty(&cfg.llm, PrettyConfig::default()).unwrap();
+        let loaded: LLMConfig = ron::from_str(&saved).unwrap();
+        assert_eq!(loaded.urls, vec![keyed_server("http://a", "sk-a")]);
+        assert!(saved.contains("api_key:"));
     }
 
     #[test]

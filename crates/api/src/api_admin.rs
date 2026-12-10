@@ -3,7 +3,7 @@ use actix_multipart::form::tempfile::TempFile;
 use actix_multipart::form::text::Text;
 use actix_multipart::form::MultipartForm;
 use actix_web::{get, post, web, Responder};
-use my_config::{Config, ConfigData};
+use my_config::{Config, ConfigData, LlmServer};
 use my_db::db_ads::{self, Ads, AdsCond};
 use my_db::db_character::{self, Bio, Character};
 use my_db::db_relation::{self, Relation, RelationCond};
@@ -42,6 +42,10 @@ pub fn scope(cfg: &mut web::ServiceConfig) {
                 web::scope("/config")
                     .service(config_get)
                     .service(config_update),
+            )
+            .service(
+                web::scope("/llm")
+                    .service(llm_check),
             ),
     );
 }
@@ -493,6 +497,20 @@ async fn config_get(config_data: web::Data<ConfigData>) -> impl Responder {
         path: config_file_path(&config_data.config_path),
         err: String::new(),
     })
+}
+
+/// Check one LLM server with the URL and key sent from the settings row, not the saved config.
+#[post("check")]
+async fn llm_check(body: web::Json<LlmServer>) -> impl Responder {
+    let server = body.into_inner();
+    let url = server.url.trim();
+    if url.is_empty() {
+        return web::Json(CommonMessage::from_err("Server URL is required".to_string()));
+    }
+    match crate::llm::chat_completion(url, &server.api_key, "ping").await {
+        Ok(reply) => web::Json(CommonMessage::from_msg(format!("Connected. Reply: {reply}"))),
+        Err(e) => web::Json(CommonMessage::from_err(e.to_string())),
+    }
 }
 
 #[post("")]

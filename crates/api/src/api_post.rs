@@ -4,7 +4,7 @@ use actix_multipart::form::tempfile::TempFile;
 use actix_multipart::form::text::Text;
 use actix_web::web::Query;
 use actix_web::{Responder, get, post, web};
-use my_config::{ChatSetupVars, ConfigData, LLMConfig};
+use my_config::{ChatSetupVars, ConfigData, LLMConfig, LlmServer};
 use my_db::db_character::{self, Character};
 use my_db::db_media::Media;
 use my_db::db_post::{Post, SearchPostCondition, string_to_offsetdatetime};
@@ -364,14 +364,14 @@ fn llm_job_status(post_id: i64) -> Option<(i64, &'static str)> {
 }
 
 struct LlmReplyPlan {
-    urls: Vec<String>,
+    servers: Vec<LlmServer>,
     prompt: String,
     room_id: i64,
     receiver_id: i64,
 }
 
 /// Decide whether this message should get an LLM reply, and build the prompt.
-/// Returns none when replies are off, every URL is empty, or there is no other member.
+/// Returns none when replies are off, every server URL is empty, or there is no other member.
 async fn prepare_llm_reply(
     dbpool: &DBPool,
     llm: &LLMConfig,
@@ -380,13 +380,13 @@ async fn prepare_llm_reply(
     current_post_id: i64,
     current_message: &str,
 ) -> Option<LlmReplyPlan> {
-    let urls: Vec<String> = llm
+    let servers: Vec<LlmServer> = llm
         .urls
         .iter()
-        .map(|url| url.trim().to_string())
-        .filter(|url| !url.is_empty())
+        .filter(|server| !server.url.trim().is_empty())
+        .cloned()
         .collect();
-    if urls.is_empty() {
+    if servers.is_empty() {
         return None;
     }
 
@@ -454,7 +454,7 @@ async fn prepare_llm_reply(
     });
 
     Some(LlmReplyPlan {
-        urls,
+        servers,
         prompt,
         room_id,
         receiver_id: receiver.id,
@@ -463,7 +463,7 @@ async fn prepare_llm_reply(
 
 /// Call the LLM and insert the reply. Does not go through `POST /api/post`.
 async fn run_llm_reply(dbpool: &DBPool, plan: LlmReplyPlan) -> bool {
-    let reply = match crate::llm::chat_completion_first(&plan.urls, &plan.prompt).await {
+    let reply = match crate::llm::chat_completion_first(&plan.servers, &plan.prompt).await {
         Ok(reply) => reply,
         Err(e) => {
             error!("LLM reply failed: {e}");
